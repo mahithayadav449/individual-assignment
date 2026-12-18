@@ -1,7 +1,6 @@
 """
-Claude-Assisted Pipeline: Leakage-Free MICE Imputation, Imbalance Handling,
-and Comprehensive Evaluation of Random Forest vs XGBoost
-===========================================================================
+ChatGPT-Assisted Pipeline: Data Cleaning, EDA, Random Forest, and XGBoost
+=========================================================================
 Student Name : Mahitha Yadav Kondaraju
 Student ID   : 25004229
 Dataset      : data/MLNN_assignment_data_2026A.xlsx
@@ -20,16 +19,8 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from sklearn.ensemble import RandomForestClassifier
-
-try:
-    from sklearn.impute import IterativeImputer
-except ImportError:
-    from sklearn.experimental import enable_iterative_imputer  # noqa: F401
-    from sklearn.impute import IterativeImputer
-
+from sklearn.impute import SimpleImputer
 from sklearn.metrics import (
-    PrecisionRecallDisplay,
-    RocCurveDisplay,
     accuracy_score,
     average_precision_score,
     classification_report,
@@ -40,28 +31,28 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, train_test_split
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
 from xgboost import XGBClassifier
 
 sns.set_theme(style="whitegrid", context="notebook")
 
-SEED = 42
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATASET_FILE = PROJECT_ROOT / "data" / "MLNN_assignment_data_2026A.xlsx"
-RESULTS_DIR = PROJECT_ROOT / "outputs" / "claude"
-RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+RANDOM_STATE = 42
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_PATH = BASE_DIR / "data" / "MLNN_assignment_data_2026A.xlsx"
+OUTPUT_DIR = BASE_DIR / "outputs" / "chatgpt"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # ---------------------------------------------------------------------------
-# 1. Domain-Aware Data Standardisation
+# 1. Data Loading & Format Standardisation
 # ---------------------------------------------------------------------------
-def clean_clinical_dataset(filepath: Path) -> pd.DataFrame:
-    """Ingest raw Excel sheet, normalise formats, recover values, and deduplicate."""
-    df = pd.read_excel(filepath, sheet_name="Data", header=1)
-    df.columns = [col.strip() for col in df.columns]
+def load_and_clean_dataset(filepath: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load the Excel dataset (header on row 2) and standardise all columns."""
+    raw_df = pd.read_excel(filepath, sheet_name="Data", header=1)
+    raw_df.columns = [str(col).strip() for col in raw_df.columns]
 
-    rename_map = {
+    column_mapping = {
         "Pregnancies": "Pregnancies",
         "glucose_level (mg/dL)": "Glucose",
         "Blood Pressure": "BloodPressure",
@@ -72,154 +63,169 @@ def clean_clinical_dataset(filepath: Path) -> pd.DataFrame:
         "Age": "Age",
         "Outcome / Target": "Outcome",
     }
-    df = df.rename(columns=rename_map)
+    raw_df = raw_df.rename(columns=column_mapping)
+    cleaned_df = raw_df.copy()
 
-    target_map = {
-        "1": 1, "1.0": 1, "positive": 1, "pos": 1, "yes": 1, "true": 1,
-        "0": 0, "0.0": 0, "negative": 0, "neg": 0, "no": 0, "false": 0,
-    }
-    df["Outcome"] = (
-        df["Outcome"]
-        .astype(str)
-        .str.strip()
-        .str.lower()
-        .map(target_map)
-    )
+    positive_tokens = {"1", "1.0", "positive", "pos", "yes", "true"}
+    negative_tokens = {"0", "0.0", "negative", "neg", "no", "false"}
 
-    na_strings = {"?", "missing", "null", "none", "n/a", "na", "nan", ""}
-
-    def clean_numeric_cell(cell):
-        if pd.isna(cell):
+    def parse_outcome(val):
+        if pd.isna(val):
             return np.nan
-        if isinstance(cell, (int, float, np.number)):
-            return float(cell)
-        s = str(cell).strip().strip('"').strip("'")
-        if s.lower() in na_strings:
+        token = str(val).strip().lower()
+        if token in positive_tokens:
+            return 1
+        if token in negative_tokens:
+            return 0
+        return np.nan
+
+    cleaned_df["Outcome"] = cleaned_df["Outcome"].apply(parse_outcome)
+
+    missing_tokens = {"?", "missing", "null", "none", "n/a", "na", ""}
+
+    def parse_numeric(val):
+        if pd.isna(val):
             return np.nan
-        if s.lower() == "zero":
+        if isinstance(val, (int, float, np.number)):
+            return float(val)
+
+        text = str(val).strip().replace('"', "").replace("'", "")
+        if text.lower() in missing_tokens:
+            return np.nan
+        if text.lower() == "zero":
             return 0.0
-        s = s.replace(",", ".")
-        matched = re.search(r"[-+]?\d*\.?\d+", s)
-        return float(matched.group()) if matched else np.nan
 
-    feature_cols = [c for c in df.columns if c != "Outcome"]
+        text = text.replace(",", ".")
+        match = re.search(r"[-+]?\d*\.?\d+", text)
+        return float(match.group()) if match else np.nan
+
+    feature_cols = [c for c in cleaned_df.columns if c != "Outcome"]
     for col in feature_cols:
-        df[col] = df[col].apply(clean_numeric_cell)
+        cleaned_df[col] = cleaned_df[col].apply(parse_numeric)
 
-    df.loc[df["BloodPressure"] == -999, "BloodPressure"] = np.nan
-    df.loc[(df["Age"] <= 0) | (df["Age"] > 120), "Age"] = np.nan
-    df.loc[df["Pregnancies"] < 0, "Pregnancies"] = np.nan
+    # Handle sentinel and physiologically impossible values
+    cleaned_df.loc[cleaned_df["BloodPressure"] == -999, "BloodPressure"] = np.nan
+    cleaned_df.loc[(cleaned_df["Age"] <= 0) | (cleaned_df["Age"] > 120), "Age"] = np.nan
+    cleaned_df.loc[cleaned_df["Pregnancies"] < 0, "Pregnancies"] = np.nan
 
-    for col in ["Glucose", "BloodPressure", "SkinThickness", "Insulin", "BMI"]:
-        df.loc[df[col] == 0, col] = np.nan
+    zero_as_missing_cols = ["Glucose", "BloodPressure", "SkinThickness", "Insulin", "BMI"]
+    for col in zero_as_missing_cols:
+        cleaned_df.loc[cleaned_df[col] == 0, col] = np.nan
 
-    # Treat implausible skin thickness artifact (> 80 mm) as missing for MICE imputation
-    df.loc[df["SkinThickness"] > 80, "SkinThickness"] = np.nan
+    cleaned_df = cleaned_df.dropna(subset=["Outcome"]).copy()
+    cleaned_df["Outcome"] = cleaned_df["Outcome"].astype(int)
 
-    df = df.dropna(subset=["Outcome"]).copy()
-    df["Outcome"] = df["Outcome"].astype(int)
+    n_before_dedup = len(cleaned_df)
+    cleaned_df = cleaned_df.drop_duplicates().reset_index(drop=True)
+    n_dups_removed = n_before_dedup - len(cleaned_df)
 
-    before = len(df)
-    df = df.drop_duplicates().reset_index(drop=True)
-    print(f"[Claude Cleaning] Rows loaded: {before} | Exact duplicates dropped: {before - len(df)} | Clean rows: {len(df)}")
-    return df
+    print(f"[ChatGPT Cleaning] Raw rows: {len(raw_df)} | Duplicates removed: {n_dups_removed} | Final rows: {len(cleaned_df)}")
+    print("[ChatGPT Cleaning] Missing values per column after format recovery:")
+    print(cleaned_df.isna().sum())
+
+    return raw_df, cleaned_df
 
 
 # ---------------------------------------------------------------------------
 # 2. Exploratory Data Analysis (EDA)
 # ---------------------------------------------------------------------------
-def generate_eda_plots(df: pd.DataFrame) -> None:
-    """Create 4 publication-quality EDA plots."""
-    # 1. Class Imbalance
+def perform_eda(df: pd.DataFrame) -> None:
+    """Generate and save well-formatted EDA plots."""
+    # Plot 1: Class Imbalance
     fig, ax = plt.subplots(figsize=(7, 5))
     counts = df["Outcome"].value_counts().sort_index()
-    ratio = counts[0] / counts[1]
-    bars = ax.bar(
-        ["Negative (0)", "Positive (1)"],
-        counts.values,
-        color=["#2b5c8f", "#d95f02"],
-        edgecolor="black",
-    )
-    for bar, cnt in zip(bars, counts.values):
+    labels = ["Non-Diabetic (0)", "Diabetic (1)"]
+    colors = ["#4C72B0", "#DD8452"]
+    bars = ax.bar(labels, counts.values, color=colors, edgecolor="black", alpha=0.9)
+    total = counts.sum()
+    for bar, count in zip(bars, counts.values):
         ax.text(
             bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + 6,
-            f"{cnt} ({cnt / len(df) * 100:.1f}%)",
+            bar.get_height() + 8,
+            f"{count} ({count / total * 100:.1f}%)",
             ha="center",
+            va="bottom",
+            fontsize=11,
             fontweight="bold",
         )
-    ax.set_title(f"Target Class Distribution (Imbalance Ratio = {ratio:.2f}:1)", fontsize=13)
-    ax.set_ylabel("Patient Count")
+    ax.set_title("Class Distribution of Diabetes Outcome (Cleaned Dataset)", fontsize=13, pad=12)
+    ax.set_ylabel("Number of Patients", fontsize=11)
     ax.set_ylim(0, max(counts.values) * 1.15)
     fig.tight_layout()
-    fig.savefig(RESULTS_DIR / "eda_1_class_imbalance.png", dpi=300)
+    p1 = OUTPUT_DIR / "eda_1_class_balance.png"
+    fig.savefig(p1, dpi=300)
     plt.close(fig)
+    print(f"Saved: {p1}")
 
-    # 2. Boxplots of Features by Outcome
+    # Plot 2: Missingness Audit
+    fig, ax = plt.subplots(figsize=(9, 5))
+    missing_pct = (df.drop(columns=["Outcome"]).isna().mean() * 100).sort_values(ascending=True)
+    missing_pct.plot(kind="barh", ax=ax, color="#C44E52", edgecolor="black", alpha=0.85)
+    for i, val in enumerate(missing_pct.values):
+        ax.text(val + 0.6, i, f"{val:.1f}%", va="center", fontsize=10)
+    ax.set_title("Missing Value Percentage per Feature (After Recovering Messy Formats)", fontsize=13, pad=12)
+    ax.set_xlabel("Missing Values (%)", fontsize=11)
+    ax.set_xlim(0, max(missing_pct.values) * 1.18)
+    fig.tight_layout()
+    p2 = OUTPUT_DIR / "eda_2_missingness.png"
+    fig.savefig(p2, dpi=300)
+    plt.close(fig)
+    print(f"Saved: {p2}")
+
+    # Plot 3: Input Feature Distributions by Outcome
     features = [c for c in df.columns if c != "Outcome"]
     fig, axes = plt.subplots(2, 4, figsize=(16, 8))
-    for ax, feat in zip(axes.flatten(), features):
-        sns.boxplot(
+    for ax, col in zip(axes.flatten(), features):
+        sns.histplot(
             data=df,
-            x="Outcome",
-            y=feat,
+            x=col,
             hue="Outcome",
-            palette=["#2b5c8f", "#d95f02"],
-            legend=False,
+            hue_order=[0, 1],
+            kde=True,
+            element="step",
+            stat="density",
+            common_norm=False,
+            palette=["#4C72B0", "#DD8452"],
             ax=ax,
         )
-        ax.set_title(feat, fontsize=11, fontweight="bold")
-        ax.set_xticks([0, 1])
-        ax.set_xticklabels(["Non-Diabetic", "Diabetic"])
+        ax.set_title(col, fontsize=11, fontweight="bold")
         ax.set_xlabel("")
-    fig.suptitle("Feature Distributions and Outliers by Diabetes Status", fontsize=14, y=1.02)
+    fig.suptitle("Input Feature Distributions Stratified by Diabetes Outcome", fontsize=14, y=1.02)
     fig.tight_layout()
-    fig.savefig(RESULTS_DIR / "eda_2_feature_boxplots.png", dpi=300, bbox_inches="tight")
+    p3 = OUTPUT_DIR / "eda_3_feature_distributions.png"
+    fig.savefig(p3, dpi=300, bbox_inches="tight")
     plt.close(fig)
+    print(f"Saved: {p3}")
 
-    # 3. Missingness Pattern Plot
-    fig, ax = plt.subplots(figsize=(10, 5))
-    miss_counts = df.drop(columns=["Outcome"]).isna().sum().sort_values(ascending=False)
-    sns.barplot(
-        x=miss_counts.index,
-        y=miss_counts.values,
-        hue=miss_counts.index,
-        palette="Reds_r",
-        legend=False,
-        ax=ax,
-    )
-    for idx, val in enumerate(miss_counts.values):
-        ax.text(idx, val + 5, f"{val}\n({val / len(df) * 100:.1f}%)", ha="center", fontsize=9)
-    ax.set_title("Missingness Count per Feature Prior to MICE Imputation", fontsize=13)
-    ax.set_ylabel("Missing Records")
-    ax.tick_params(axis="x", rotation=25)
-    ax.set_ylim(0, max(miss_counts.values) * 1.18)
-    fig.tight_layout()
-    fig.savefig(RESULTS_DIR / "eda_3_missingness_counts.png", dpi=300)
-    plt.close(fig)
-
-    # 4. Spearman Correlation Heatmap
+    # Plot 4: Correlation Matrix Heatmap
     fig, ax = plt.subplots(figsize=(9.5, 7.5))
-    corr = df.corr(method="spearman")
+    corr_matrix = df.corr(numeric_only=True)
+    mask = np.triu(np.ones_like(corr_matrix, dtype=bool))
     sns.heatmap(
-        corr,
+        corr_matrix,
+        mask=mask,
         annot=True,
         fmt=".2f",
-        cmap="coolwarm",
+        cmap="RdBu_r",
         center=0,
-        linewidths=0.5,
+        square=True,
+        linewidths=0.6,
+        cbar_kws={"shrink": 0.8},
         ax=ax,
     )
-    ax.set_title("Spearman Rank Correlation Matrix", fontsize=13)
+    ax.set_title("Pearson Correlation Matrix of Cleaned Features and Target", fontsize=13, pad=12)
     fig.tight_layout()
-    fig.savefig(RESULTS_DIR / "eda_4_spearman_correlation.png", dpi=300)
+    p4 = OUTPUT_DIR / "eda_4_correlation_matrix.png"
+    fig.savefig(p4, dpi=300)
     plt.close(fig)
+    print(f"Saved: {p4}")
 
 
 # ---------------------------------------------------------------------------
-# 3. Multi-Split Tuning & Evaluation
+# 3. Model Training, Train-Test Split Comparison & Hyperparameter Tuning
 # ---------------------------------------------------------------------------
-def compute_metrics(y_true, y_pred, y_prob) -> dict:
+def evaluate_predictions(y_true, y_pred, y_prob) -> dict:
+    """Compute comprehensive binary classification metrics."""
     return {
         "Accuracy": accuracy_score(y_true, y_pred),
         "Precision": precision_score(y_true, y_pred, zero_division=0),
@@ -231,142 +237,125 @@ def compute_metrics(y_true, y_pred, y_prob) -> dict:
     }
 
 
-def train_and_evaluate(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Evaluate 80/20, 75/25, and 70/30 splits with MICE + RandomizedSearchCV."""
+def run_split_and_tuning_experiments(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Explore 80/20 and 70/30 splits with GridSearchCV for RF and XGBoost."""
     X = df.drop(columns=["Outcome"])
     y = df["Outcome"]
 
-    splits = [0.20, 0.25, 0.30]
-    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
-    records = []
-    primary_artifacts = {}
+    split_fractions = [0.20, 0.30]
+    results_records = []
+    best_artifacts = {}
 
-    rf_dist = {
-        "clf__n_estimators": [150, 250, 350, 450],
-        "clf__max_depth": [4, 6, 8, 10, None],
-        "clf__min_samples_split": [2, 5, 10],
-        "clf__min_samples_leaf": [1, 2, 4, 6],
-        "clf__max_features": ["sqrt", "log2", 0.7],
+    cv_strategy = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+
+    rf_param_grid = {
+        "model__n_estimators": [100, 200, 300],
+        "model__max_depth": [4, 6, 8, None],
+        "model__min_samples_split": [2, 5],
+        "model__min_samples_leaf": [1, 2],
     }
 
-    xgb_dist = {
-        "clf__n_estimators": [100, 150, 250, 350],
-        "clf__max_depth": [2, 3, 4, 5],
-        "clf__learning_rate": [0.02, 0.04, 0.06, 0.1],
-        "clf__subsample": [0.7, 0.85, 1.0],
-        "clf__colsample_bytree": [0.7, 0.85, 1.0],
-        "clf__reg_alpha": [0.0, 0.1, 0.5],
-        "clf__reg_lambda": [1.0, 2.0, 5.0],
+    xgb_param_grid = {
+        "model__n_estimators": [100, 200],
+        "model__max_depth": [3, 4, 5],
+        "model__learning_rate": [0.03, 0.05, 0.1],
+        "model__subsample": [0.8, 1.0],
+        "model__colsample_bytree": [0.8, 1.0],
     }
 
-    for test_frac in splits:
-        split_name = f"{int((1 - test_frac) * 100)}/{int(test_frac * 100)}"
+    for test_size in split_fractions:
+        split_label = f"{int((1 - test_size) * 100)}/{int(test_size * 100)}"
+        print(f"\n[ChatGPT Training] Running GridSearchCV for {split_label} split...")
         X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=test_frac, stratify=y, random_state=SEED
+            X, y, test_size=test_size, stratify=y, random_state=RANDOM_STATE
         )
 
-        neg_cnt = int((y_train == 0).sum())
-        pos_cnt = int((y_train == 1).sum())
-        pos_weight = neg_cnt / pos_cnt
-
-        rf_pipeline = Pipeline([
-            ("imputer", IterativeImputer(random_state=SEED, max_iter=15)),
-            ("clf", RandomForestClassifier(
-                class_weight="balanced",
-                random_state=SEED,
-                n_jobs=-1,
-            )),
+        # Single-threaded estimators inside parallel GridSearchCV avoid thread contention
+        rf_pipe = Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("model", RandomForestClassifier(random_state=RANDOM_STATE, n_jobs=1)),
         ])
-        rf_search = RandomizedSearchCV(
-            rf_pipeline,
-            param_distributions=rf_dist,
-            n_iter=25,
-            cv=cv,
-            scoring="roc_auc",
-            random_state=SEED,
+        rf_grid = GridSearchCV(
+            rf_pipe,
+            rf_param_grid,
+            cv=cv_strategy,
+            scoring="f1",
             n_jobs=-1,
             refit=True,
         )
-        rf_search.fit(X_train, y_train)
-        rf_pred = rf_search.predict(X_test)
-        rf_prob = rf_search.predict_proba(X_test)[:, 1]
-        records.append({
-            "Split": split_name,
-            "Model": "Random Forest (Balanced + MICE)",
-            "CV_Best_ROC_AUC": rf_search.best_score_,
-            **compute_metrics(y_test, rf_pred, rf_prob),
-            "Best_Params": str(rf_search.best_params_),
+        rf_grid.fit(X_train, y_train)
+        rf_pred = rf_grid.predict(X_test)
+        rf_prob = rf_grid.predict_proba(X_test)[:, 1]
+        rf_metrics = evaluate_predictions(y_test, rf_pred, rf_prob)
+        results_records.append({
+            "Split": split_label,
+            "Model": "Random Forest",
+            "CV_Best_F1": rf_grid.best_score_,
+            **rf_metrics,
+            "Best_Params": str(rf_grid.best_params_),
         })
 
-        xgb_pipeline = Pipeline([
-            ("imputer", IterativeImputer(random_state=SEED, max_iter=15)),
-            ("clf", XGBClassifier(
-                scale_pos_weight=pos_weight,
+        xgb_pipe = Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("model", XGBClassifier(
+                random_state=RANDOM_STATE,
                 eval_metric="logloss",
-                random_state=SEED,
-                n_jobs=-1,
+                n_jobs=1,
             )),
         ])
-        xgb_search = RandomizedSearchCV(
-            xgb_pipeline,
-            param_distributions=xgb_dist,
-            n_iter=30,
-            cv=cv,
-            scoring="roc_auc",
-            random_state=SEED,
+        xgb_grid = GridSearchCV(
+            xgb_pipe,
+            xgb_param_grid,
+            cv=cv_strategy,
+            scoring="f1",
             n_jobs=-1,
             refit=True,
         )
-        xgb_search.fit(X_train, y_train)
-        xgb_pred = xgb_search.predict(X_test)
-        xgb_prob = xgb_search.predict_proba(X_test)[:, 1]
-        records.append({
-            "Split": split_name,
-            "Model": "XGBoost (Weighted + MICE)",
-            "CV_Best_ROC_AUC": xgb_search.best_score_,
-            **compute_metrics(y_test, xgb_pred, xgb_prob),
-            "Best_Params": str(xgb_search.best_params_),
+        xgb_grid.fit(X_train, y_train)
+        xgb_pred = xgb_grid.predict(X_test)
+        xgb_prob = xgb_grid.predict_proba(X_test)[:, 1]
+        xgb_metrics = evaluate_predictions(y_test, xgb_pred, xgb_prob)
+        results_records.append({
+            "Split": split_label,
+            "Model": "XGBoost",
+            "CV_Best_F1": xgb_grid.best_score_,
+            **xgb_metrics,
+            "Best_Params": str(xgb_grid.best_params_),
         })
 
-        print(f"\n--- Split {split_name} ---")
-        print("RF Best Params :", rf_search.best_params_)
+        print(f"=== Results for {split_label} Train-Test Split ===")
+        print("Random Forest Best Params:", rf_grid.best_params_)
         print(classification_report(y_test, rf_pred, target_names=["Non-Diabetic", "Diabetic"]))
-        print("XGB Best Params:", xgb_search.best_params_)
+        print("XGBoost Best Params:", xgb_grid.best_params_)
         print(classification_report(y_test, xgb_pred, target_names=["Non-Diabetic", "Diabetic"]))
 
-        if test_frac == 0.20:
-            primary_artifacts = {
+        if test_size == 0.20:
+            best_artifacts = {
                 "X_train": X_train,
                 "X_test": X_test,
                 "y_train": y_train,
                 "y_test": y_test,
-                "pos_weight": pos_weight,
-                "rf_model": rf_search.best_estimator_,
-                "xgb_model": xgb_search.best_estimator_,
+                "rf_estimator": rf_grid.best_estimator_,
+                "xgb_estimator": xgb_grid.best_estimator_,
                 "rf_pred": rf_pred,
                 "xgb_pred": xgb_pred,
-                "rf_prob": rf_prob,
-                "xgb_prob": xgb_prob,
-                "rf_params": rf_search.best_params_,
-                "xgb_params": xgb_search.best_params_,
+                "rf_best_params": rf_grid.best_params_,
+                "xgb_best_params": xgb_grid.best_params_,
             }
 
-    metrics_df = pd.DataFrame(records)
-    metrics_df.to_csv(RESULTS_DIR / "claude_model_metrics.csv", index=False)
-    return metrics_df, primary_artifacts
+    results_df = pd.DataFrame(results_records)
+    results_df.to_csv(OUTPUT_DIR / "model_comparison_metrics.csv", index=False)
+    return results_df, best_artifacts
 
 
 # ---------------------------------------------------------------------------
-# 4. Evaluation Visualisations
+# 4. Diagnostic & Evaluation Plots
 # ---------------------------------------------------------------------------
-def generate_evaluation_plots(metrics_df: pd.DataFrame, art: dict) -> None:
-    """Create confusion matrices, ROC/PR curves, split impact, and epoch plots."""
-    y_test = art["y_test"]
-
-    # 1. Split Impact Plot
-    melted = metrics_df.melt(
+def plot_split_comparison(results_df: pd.DataFrame) -> None:
+    """Plot performance impact across train-test split ratios."""
+    melted = results_df.melt(
         id_vars=["Split", "Model"],
-        value_vars=["Recall", "F1_Score", "ROC_AUC", "PR_AUC"],
+        value_vars=["Recall", "F1_Score", "ROC_AUC", "Accuracy"],
         var_name="Metric",
         value_name="Score",
     )
@@ -377,165 +366,184 @@ def generate_evaluation_plots(metrics_df: pd.DataFrame, art: dict) -> None:
         hue="Split",
         col="Model",
         kind="bar",
-        palette="viridis",
+        palette="Set2",
         height=5,
-        aspect=1.15,
+        aspect=1.1,
     )
+    g.set_axis_labels("Evaluation Metric", "Score")
     g.set(ylim=(0, 1.05))
-    g.fig.suptitle("Sensitivity to Train-Test Split Fraction (MICE + Class-Balanced)", fontsize=14, y=1.04)
-    g.savefig(RESULTS_DIR / "eval_1_split_sensitivity.png", dpi=300, bbox_inches="tight")
-    plt.close(g.fig)
+    g.figure.suptitle("Impact of Train-Test Split Ratio on Tuned Model Performance", fontsize=14, y=1.04)
+    p = OUTPUT_DIR / "eval_1_split_comparison.png"
+    g.savefig(p, dpi=300, bbox_inches="tight")
+    plt.close(g.figure)
+    print(f"Saved: {p}")
 
-    # 2. Confusion Matrices (80/20)
+
+def plot_confusion_matrices(artifacts: dict) -> None:
+    """Plot side-by-side confusion matrices for Random Forest and XGBoost (80/20 split)."""
+    y_test = artifacts["y_test"]
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
-    for ax, title, preds in [
-        (axes[0], "Random Forest (Balanced, 80/20)", art["rf_pred"]),
-        (axes[1], "XGBoost (Weighted, 80/20)", art["xgb_pred"]),
+
+    for ax, name, preds in [
+        (axes[0], "Tuned Random Forest (80/20)", artifacts["rf_pred"]),
+        (axes[1], "Tuned XGBoost (80/20)", artifacts["xgb_pred"]),
     ]:
         cm = confusion_matrix(y_test, preds)
         sns.heatmap(
             cm,
             annot=True,
             fmt="d",
-            cmap="Oranges",
-            xticklabels=["Pred: 0", "Pred: 1"],
-            yticklabels=["True: 0", "True: 1"],
+            cmap="Blues",
+            xticklabels=["Pred: Non-Diabetic", "Pred: Diabetic"],
+            yticklabels=["True: Non-Diabetic", "True: Diabetic"],
             cbar=False,
             ax=ax,
         )
-        ax.set_title(title, fontsize=12, fontweight="bold")
+        ax.set_title(name, fontsize=12, fontweight="bold")
         ax.set_xlabel("Predicted Label")
-        ax.set_ylabel("Actual Label")
+        ax.set_ylabel("True Label")
+
+    fig.suptitle("Confusion Matrices on Held-Out Test Set", fontsize=14, y=1.02)
     fig.tight_layout()
-    fig.savefig(RESULTS_DIR / "eval_2_confusion_matrices.png", dpi=300)
+    p = OUTPUT_DIR / "eval_2_confusion_matrices.png"
+    fig.savefig(p, dpi=300, bbox_inches="tight")
     plt.close(fig)
+    print(f"Saved: {p}")
 
-    # 3. ROC and Precision-Recall Curves
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5.5))
-    RocCurveDisplay.from_predictions(y_test, art["rf_prob"], name="Random Forest", ax=axes[0])
-    RocCurveDisplay.from_predictions(y_test, art["xgb_prob"], name="XGBoost", ax=axes[0])
-    axes[0].plot([0, 1], [0, 1], "k--", alpha=0.5)
-    axes[0].set_title("ROC Curve Comparison (80/20 Split)")
 
-    PrecisionRecallDisplay.from_predictions(y_test, art["rf_prob"], name="Random Forest", ax=axes[1])
-    PrecisionRecallDisplay.from_predictions(y_test, art["xgb_prob"], name="XGBoost", ax=axes[1])
-    axes[1].set_title("Precision-Recall Curve Comparison (80/20 Split)")
-    fig.tight_layout()
-    fig.savefig(RESULTS_DIR / "eval_3_roc_pr_curves.png", dpi=300)
-    plt.close(fig)
+def plot_epoch_convergence(artifacts: dict) -> None:
+    """Plot loss & performance metric as a function of training epoch/trees."""
+    X_train = artifacts["X_train"]
+    X_test = artifacts["X_test"]
+    y_train = artifacts["y_train"]
+    y_test = artifacts["y_test"]
 
-    # 4. Loss & Metric vs Epoch / Trees Convergence Plot
-    imputer = IterativeImputer(random_state=SEED, max_iter=15)
-    X_tr_imp = imputer.fit_transform(art["X_train"])
-    X_te_imp = imputer.transform(art["X_test"])
+    imputer = SimpleImputer(strategy="median")
+    X_tr_imp = imputer.fit_transform(X_train)
+    X_te_imp = imputer.transform(X_test)
 
-    xgb_p = {k.replace("clf__", ""): v for k, v in art["xgb_params"].items()}
-    xgb_p["n_estimators"] = 300
-    xgb_curve_model = XGBClassifier(
-        **xgb_p,
-        scale_pos_weight=art["pos_weight"],
+    xgb_params = {
+        k.replace("model__", ""): v
+        for k, v in artifacts["xgb_best_params"].items()
+    }
+    xgb_params["n_estimators"] = max(xgb_params.get("n_estimators", 200), 250)
+    xgb_epoch_model = XGBClassifier(
+        **xgb_params,
+        random_state=RANDOM_STATE,
         eval_metric=["logloss", "auc"],
-        random_state=SEED,
-        n_jobs=-1,
+        n_jobs=1,
     )
-    xgb_curve_model.fit(
+    xgb_epoch_model.fit(
         X_tr_imp,
-        art["y_train"],
-        eval_set=[(X_tr_imp, art["y_train"]), (X_te_imp, y_test)],
+        y_train,
+        eval_set=[(X_tr_imp, y_train), (X_te_imp, y_test)],
         verbose=False,
     )
-    hist = xgb_curve_model.evals_result()
-    epochs = np.arange(1, len(hist["validation_0"]["logloss"]) + 1)
+    evals = xgb_epoch_model.evals_result()
+    epochs = np.arange(1, len(evals["validation_0"]["logloss"]) + 1)
 
-    rf_p = {
-        k.replace("clf__", ""): v
-        for k, v in art["rf_params"].items()
-        if k != "clf__n_estimators"
+    rf_params = {
+        k.replace("model__", ""): v
+        for k, v in artifacts["rf_best_params"].items()
+        if k != "model__n_estimators"
     }
-    n_tree_grid = [10, 25, 50, 100, 150, 200, 250, 300, 350]
-    rf_tr_ll, rf_val_ll, rf_val_auc = [], [], []
-    rf_iter = RandomForestClassifier(
-        **rf_p,
-        class_weight="balanced",
+    tree_counts = [10, 25, 50, 75, 100, 150, 200, 250, 300]
+    rf_tr_loss, rf_te_loss, rf_te_auc = [], [], []
+    rf_iter_model = RandomForestClassifier(
+        **rf_params,
         warm_start=True,
-        random_state=SEED,
+        random_state=RANDOM_STATE,
         n_jobs=-1,
     )
-    for n_t in n_tree_grid:
-        rf_iter.set_params(n_estimators=n_t)
-        rf_iter.fit(X_tr_imp, art["y_train"])
-        rf_tr_ll.append(log_loss(art["y_train"], rf_iter.predict_proba(X_tr_imp)[:, 1]))
-        val_p = rf_iter.predict_proba(X_te_imp)[:, 1]
-        rf_val_ll.append(log_loss(y_test, val_p))
-        rf_val_auc.append(roc_auc_score(y_test, val_p))
+    for n_trees in tree_counts:
+        rf_iter_model.set_params(n_estimators=n_trees)
+        rf_iter_model.fit(X_tr_imp, y_train)
+        rf_tr_loss.append(log_loss(y_train, rf_iter_model.predict_proba(X_tr_imp)[:, 1]))
+        te_prob = rf_iter_model.predict_proba(X_te_imp)[:, 1]
+        rf_te_loss.append(log_loss(y_test, te_prob))
+        rf_te_auc.append(roc_auc_score(y_test, te_prob))
 
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-    axes[0, 0].plot(epochs, hist["validation_0"]["logloss"], label="Train Log-Loss", lw=2)
-    axes[0, 0].plot(epochs, hist["validation_1"]["logloss"], label="Validation Log-Loss", lw=2)
-    axes[0, 0].set_title("XGBoost: Log-Loss vs Boosting Epoch")
+
+    axes[0, 0].plot(epochs, evals["validation_0"]["logloss"], label="Train Log-Loss", lw=2)
+    axes[0, 0].plot(epochs, evals["validation_1"]["logloss"], label="Validation Log-Loss", lw=2)
+    axes[0, 0].set_title("XGBoost: Log-Loss vs Epoch (Boosting Round)")
     axes[0, 0].set_xlabel("Epoch (Boosting Iteration)")
     axes[0, 0].set_ylabel("Log-Loss")
     axes[0, 0].legend()
 
-    axes[0, 1].plot(epochs, hist["validation_0"]["auc"], label="Train ROC-AUC", lw=2)
-    axes[0, 1].plot(epochs, hist["validation_1"]["auc"], label="Validation ROC-AUC", lw=2)
-    axes[0, 1].set_title("XGBoost: ROC-AUC vs Boosting Epoch")
+    axes[0, 1].plot(epochs, evals["validation_0"]["auc"], label="Train ROC-AUC", lw=2)
+    axes[0, 1].plot(epochs, evals["validation_1"]["auc"], label="Validation ROC-AUC", lw=2)
+    axes[0, 1].set_title("XGBoost: ROC-AUC vs Epoch (Boosting Round)")
     axes[0, 1].set_xlabel("Epoch (Boosting Iteration)")
     axes[0, 1].set_ylabel("ROC-AUC")
     axes[0, 1].legend()
 
-    axes[1, 0].plot(n_tree_grid, rf_tr_ll, marker="o", label="Train Log-Loss", lw=2)
-    axes[1, 0].plot(n_tree_grid, rf_val_ll, marker="s", label="Validation Log-Loss", lw=2)
-    axes[1, 0].set_title("Random Forest: Log-Loss vs Ensemble Size")
-    axes[1, 0].set_xlabel("Number of Trees")
+    axes[1, 0].plot(tree_counts, rf_tr_loss, marker="o", label="Train Log-Loss", lw=2)
+    axes[1, 0].plot(tree_counts, rf_te_loss, marker="s", label="Validation Log-Loss", lw=2)
+    axes[1, 0].set_title("Random Forest: Log-Loss vs Number of Trees")
+    axes[1, 0].set_xlabel("Number of Trees (n_estimators)")
     axes[1, 0].set_ylabel("Log-Loss")
     axes[1, 0].legend()
 
-    axes[1, 1].plot(n_tree_grid, rf_val_auc, marker="s", color="#d95f02", label="Validation ROC-AUC", lw=2)
-    axes[1, 1].set_title("Random Forest: Validation ROC-AUC vs Ensemble Size")
-    axes[1, 1].set_xlabel("Number of Trees")
+    axes[1, 1].plot(tree_counts, rf_te_auc, marker="s", color="#2ca02c", label="Validation ROC-AUC", lw=2)
+    axes[1, 1].set_title("Random Forest: Validation ROC-AUC vs Number of Trees")
+    axes[1, 1].set_xlabel("Number of Trees (n_estimators)")
     axes[1, 1].set_ylabel("ROC-AUC")
     axes[1, 1].legend()
 
-    fig.suptitle("Training Convergence & Overfitting Diagnostics", fontsize=14, y=1.01)
+    fig.suptitle("Model Convergence & Metric Progression Across Epochs / Ensemble Size", fontsize=14, y=1.01)
     fig.tight_layout()
-    fig.savefig(RESULTS_DIR / "eval_4_metric_vs_epoch.png", dpi=300, bbox_inches="tight")
+    p = OUTPUT_DIR / "eval_3_metric_vs_epoch.png"
+    fig.savefig(p, dpi=300, bbox_inches="tight")
     plt.close(fig)
+    print(f"Saved: {p}")
 
-    # 5. Feature Importance Comparison
-    feat_names = list(art["X_train"].columns)
+
+def plot_feature_importances(artifacts: dict, feature_names: list[str]) -> None:
+    """Compare feature importances from tuned Random Forest and XGBoost."""
+    rf_imp = artifacts["rf_estimator"].named_steps["model"].feature_importances_
+    xgb_imp = artifacts["xgb_estimator"].named_steps["model"].feature_importances_
+
     imp_df = pd.DataFrame({
-        "Feature": feat_names,
-        "Random Forest": art["rf_model"].named_steps["clf"].feature_importances_,
-        "XGBoost": art["xgb_model"].named_steps["clf"].feature_importances_,
+        "Feature": feature_names,
+        "Random Forest": rf_imp,
+        "XGBoost": xgb_imp,
     }).sort_values("XGBoost", ascending=True)
 
     fig, ax = plt.subplots(figsize=(10, 6))
-    y_idx = np.arange(len(imp_df))
-    ax.barh(y_idx - 0.18, imp_df["Random Forest"], 0.36, label="Random Forest", color="#2b5c8f")
-    ax.barh(y_idx + 0.18, imp_df["XGBoost"], 0.36, label="XGBoost", color="#d95f02")
-    ax.set_yticks(y_idx)
+    y_pos = np.arange(len(imp_df))
+    height = 0.36
+    ax.barh(y_pos - height / 2, imp_df["Random Forest"], height, label="Random Forest", color="#4C72B0")
+    ax.barh(y_pos + height / 2, imp_df["XGBoost"], height, label="XGBoost", color="#DD8452")
+    ax.set_yticks(y_pos)
     ax.set_yticklabels(imp_df["Feature"])
-    ax.set_xlabel("Gini / Gain Importance")
-    ax.set_title("Feature Importance (MICE-Imputed, Class-Weighted Models)", fontsize=13)
+    ax.set_xlabel("Relative Feature Importance")
+    ax.set_title("Feature Importance Comparison (Tuned Random Forest vs XGBoost)", fontsize=13)
     ax.legend()
     fig.tight_layout()
-    fig.savefig(RESULTS_DIR / "eval_5_feature_importance.png", dpi=300)
+    p = OUTPUT_DIR / "eval_4_feature_importance.png"
+    fig.savefig(p, dpi=300)
     plt.close(fig)
+    print(f"Saved: {p}")
 
 
 # ---------------------------------------------------------------------------
-# 5. Entry Point
+# 5. Main Execution Entry Point
 # ---------------------------------------------------------------------------
 def main() -> None:
-    print("Running Claude-Assisted ML Pipeline...")
-    clean_df = clean_clinical_dataset(DATASET_FILE)
-    generate_eda_plots(clean_df)
-    metrics_df, artifacts = train_and_evaluate(clean_df)
-    print("\n=== Claude Pipeline Summary Metrics ===")
-    print(metrics_df[["Split", "Model", "Accuracy", "Precision", "Recall", "F1_Score", "ROC_AUC", "PR_AUC"]])
-    generate_evaluation_plots(metrics_df, artifacts)
-    print(f"\nAll figures and metrics saved successfully to: {RESULTS_DIR}")
+    print("Running ChatGPT-Assisted ML Pipeline...")
+    _, cleaned_df = load_and_clean_dataset(DATA_PATH)
+    perform_eda(cleaned_df)
+    results_df, artifacts = run_split_and_tuning_experiments(cleaned_df)
+    print("\n=== ChatGPT Pipeline Summary Metrics ===")
+    print(results_df[["Split", "Model", "Accuracy", "Precision", "Recall", "F1_Score", "ROC_AUC", "PR_AUC"]])
+
+    plot_split_comparison(results_df)
+    plot_confusion_matrices(artifacts)
+    plot_epoch_convergence(artifacts)
+    plot_feature_importances(artifacts, list(artifacts["X_train"].columns))
+    print(f"\nAll figures and metrics saved successfully to: {OUTPUT_DIR}")
 
 
 if __name__ == "__main__":
