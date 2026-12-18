@@ -5,21 +5,13 @@ and Comprehensive Evaluation of Random Forest vs XGBoost
 Student Name : Mahitha Yadav Kondaraju
 Student ID   : 25004229
 Dataset      : data/MLNN_assignment_data_2026A.xlsx
-
-Key Differences from ChatGPT Pipeline (for GenAI Comparison):
-- Uses multivariate IterativeImputer (MICE) inside scikit-learn Pipelines
-  instead of univariate median imputation to preserve inter-feature relationships.
-- Explicitly addresses class imbalance via class_weight='balanced' (RF) and
-  scale_pos_weight (XGBoost).
-- Evaluates three train-test split ratios (80/20, 75/25, 70/30) and tunes
-  hyperparameters via RandomizedSearchCV optimising ROC-AUC.
-- Adds ROC & Precision-Recall curves, OOB/validation convergence tracking,
-  and early-stopping analysis to prevent overfitting.
 """
 
 from pathlib import Path
 import re
 import warnings
+
+warnings.filterwarnings("ignore")
 
 import matplotlib
 matplotlib.use("Agg")
@@ -28,8 +20,13 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.experimental import enable_iterative_imputer  # noqa: F401
-from sklearn.impute import IterativeImputer
+
+try:
+    from sklearn.impute import IterativeImputer
+except ImportError:
+    from sklearn.experimental import enable_iterative_imputer  # noqa: F401
+    from sklearn.impute import IterativeImputer
+
 from sklearn.metrics import (
     PrecisionRecallDisplay,
     RocCurveDisplay,
@@ -47,7 +44,6 @@ from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, train_t
 from sklearn.pipeline import Pipeline
 from xgboost import XGBClassifier
 
-warnings.filterwarnings("ignore")
 sns.set_theme(style="whitegrid", context="notebook")
 
 SEED = 42
@@ -78,7 +74,6 @@ def clean_clinical_dataset(filepath: Path) -> pd.DataFrame:
     }
     df = df.rename(columns=rename_map)
 
-    # Normalise mixed target strings
     target_map = {
         "1": 1, "1.0": 1, "positive": 1, "pos": 1, "yes": 1, "true": 1,
         "0": 0, "0.0": 0, "negative": 0, "neg": 0, "no": 0, "false": 0,
@@ -111,17 +106,14 @@ def clean_clinical_dataset(filepath: Path) -> pd.DataFrame:
     for col in feature_cols:
         df[col] = df[col].apply(clean_numeric_cell)
 
-    # Domain validity checks
     df.loc[df["BloodPressure"] == -999, "BloodPressure"] = np.nan
     df.loc[(df["Age"] <= 0) | (df["Age"] > 120), "Age"] = np.nan
     df.loc[df["Pregnancies"] < 0, "Pregnancies"] = np.nan
 
-    # Physiological zeros represent missing clinical measurements
     for col in ["Glucose", "BloodPressure", "SkinThickness", "Insulin", "BMI"]:
         df.loc[df[col] == 0, col] = np.nan
 
-    # Cap extreme skin thickness measurement artifact (e.g., 99 mm) using IQR-consistent domain cap or flag
-    # Here we retain values <= 80 mm and treat > 80 mm as implausible measurement error -> NaN for MICE imputation
+    # Treat implausible skin thickness artifact (> 80 mm) as missing for MICE imputation
     df.loc[df["SkinThickness"] > 80, "SkinThickness"] = np.nan
 
     df = df.dropna(subset=["Outcome"]).copy()
@@ -163,7 +155,7 @@ def generate_eda_plots(df: pd.DataFrame) -> None:
     fig.savefig(RESULTS_DIR / "eda_1_class_imbalance.png", dpi=300)
     plt.close(fig)
 
-    # 2. Boxplots of Features by Outcome (Outlier & Shift Inspection)
+    # 2. Boxplots of Features by Outcome
     features = [c for c in df.columns if c != "Outcome"]
     fig, axes = plt.subplots(2, 4, figsize=(16, 8))
     for ax, feat in zip(axes.flatten(), features):
@@ -171,10 +163,13 @@ def generate_eda_plots(df: pd.DataFrame) -> None:
             data=df,
             x="Outcome",
             y=feat,
-            palette={0: "#2b5c8f", 1: "#d95f02"},
+            hue="Outcome",
+            palette=["#2b5c8f", "#d95f02"],
+            legend=False,
             ax=ax,
         )
         ax.set_title(feat, fontsize=11, fontweight="bold")
+        ax.set_xticks([0, 1])
         ax.set_xticklabels(["Non-Diabetic", "Diabetic"])
         ax.set_xlabel("")
     fig.suptitle("Feature Distributions and Outliers by Diabetes Status", fontsize=14, y=1.02)
@@ -185,18 +180,25 @@ def generate_eda_plots(df: pd.DataFrame) -> None:
     # 3. Missingness Pattern Plot
     fig, ax = plt.subplots(figsize=(10, 5))
     miss_counts = df.drop(columns=["Outcome"]).isna().sum().sort_values(ascending=False)
-    sns.barplot(x=miss_counts.index, y=miss_counts.values, palette="Reds_r", ax=ax)
+    sns.barplot(
+        x=miss_counts.index,
+        y=miss_counts.values,
+        hue=miss_counts.index,
+        palette="Reds_r",
+        legend=False,
+        ax=ax,
+    )
     for idx, val in enumerate(miss_counts.values):
         ax.text(idx, val + 5, f"{val}\n({val / len(df) * 100:.1f}%)", ha="center", fontsize=9)
     ax.set_title("Missingness Count per Feature Prior to MICE Imputation", fontsize=13)
     ax.set_ylabel("Missing Records")
-    ax.set_xticklabels(ax.get_xticklabels(), rotation=25, ha="right")
+    ax.tick_params(axis="x", rotation=25)
     ax.set_ylim(0, max(miss_counts.values) * 1.18)
     fig.tight_layout()
     fig.savefig(RESULTS_DIR / "eda_3_missingness_counts.png", dpi=300)
     plt.close(fig)
 
-    # 4. Spearman Correlation Heatmap (robust to skewed clinical variables)
+    # 4. Spearman Correlation Heatmap
     fig, ax = plt.subplots(figsize=(9.5, 7.5))
     corr = df.corr(method="spearman")
     sns.heatmap(
@@ -263,12 +265,10 @@ def train_and_evaluate(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
             X, y, test_size=test_frac, stratify=y, random_state=SEED
         )
 
-        # Compute training-fold imbalance ratio for XGBoost scale_pos_weight
         neg_cnt = int((y_train == 0).sum())
         pos_cnt = int((y_train == 1).sum())
         pos_weight = neg_cnt / pos_cnt
 
-        # 1. Random Forest with MICE Imputation & Balanced Class Weights
         rf_pipeline = Pipeline([
             ("imputer", IterativeImputer(random_state=SEED, max_iter=15)),
             ("clf", RandomForestClassifier(
@@ -298,7 +298,6 @@ def train_and_evaluate(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
             "Best_Params": str(rf_search.best_params_),
         })
 
-        # 2. XGBoost with MICE Imputation & scale_pos_weight
         xgb_pipeline = Pipeline([
             ("imputer", IterativeImputer(random_state=SEED, max_iter=15)),
             ("clf", XGBClassifier(
